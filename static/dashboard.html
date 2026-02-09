@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>mud</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+<style>
+body { font-family: sans-serif; padding: 20px; background: #fafafa; }
+.tabs { margin-bottom: 20px; }
+button { margin-right: 5px; padding: 5px 12px; border: none; border-radius: 5px; background: #ddd; cursor: pointer; }
+button.active { background: #333; color: #fff; }
+#board { margin-top: 20px; }
+canvas { max-width: 100%; }
+.calendar { display: grid; gap: 5px; }
+.calendar-cell { display: flex; align-items: center; justify-content: center; border-radius: 6px; font-size: 1.5em; background: #eee; height: 60px; width: 60px; flex-direction: column; cursor: pointer; }
+.calendar-label { font-size: 0.7em; color: #555; margin-top: 2px; text-align: center; }
+</style>
+</head>
+<body>
+
+<div class="tabs">
+  <button class="tab-button active" onclick="loadView('daily', this)">Daily</button>
+  <button class="tab-button" onclick="loadView('weekly', this)">Weekly</button>
+  <button class="tab-button" onclick="loadView('monthly', this)">Monthly</button>
+  <button class="tab-button" onclick="loadView('yearly', this)">Yearly</button>
+</div>
+
+<div id="board">
+  <canvas id="chartCanvas"></canvas>
+</div>
+
+<script>
+let currentView = 'daily';
+let currentMonthFilter = null;
+let currentDayFilter = null;
+let refreshInterval = null;
+let chartInstance = null;
+
+// generate pastel color per emoji
+function emojiColor(emoji){
+    let hash=0; for(let i=0;i<emoji.length;i++) hash=emoji.charCodeAt(i)+((hash<<5)-hash);
+    let h = hash % 360;
+    return `hsl(${h},70%,80%)`;
+}
+
+async function loadView(view, btn){
+    currentView = view;
+    if(view==='yearly') { currentMonthFilter = null; currentDayFilter = null; }
+    else if(view==='monthly') { currentDayFilter = null; }
+
+    document.querySelectorAll('.tab-button').forEach(b=>b.classList.remove('active'));
+    btn.classList.add('active');
+
+    const board = document.getElementById('board');
+    board.innerHTML = '<canvas id="chartCanvas"></canvas>';
+    const canvas = document.getElementById('chartCanvas');
+
+    async function fetchAndRender(){
+        if(view==='daily'){
+            const messages = await fetch(`/moods/messages?view=daily&limit=200`).then(r=>r.json());
+            let filtered = messages;
+            if(currentMonthFilter) filtered = filtered.filter(m=>new Date(m.created_at).getMonth()+1 === currentMonthFilter);
+            if(currentDayFilter) filtered = filtered.filter(m=>new Date(m.created_at).getDate() === currentDayFilter);
+
+            const emojis = [...new Set(filtered.map(m=>m.content))];
+            const dataPoints = filtered.map(m=>{
+                const date = new Date(m.created_at);
+                const x = date.getHours() + date.getMinutes()/60;
+                const y = emojis.indexOf(m.content);
+                return {x,y,emoji:m.content,created_at:m.created_at};
+            });
+
+            if(chartInstance) chartInstance.destroy();
+            chartInstance = new Chart(canvas.getContext('2d'),{
+                type:'scatter',
+                data:{datasets:[{
+                    label:'Mood scatter',
+                    data:dataPoints,
+                    pointRadius:10,
+                    pointBackgroundColor:dataPoints.map(d=>emojiColor(d.emoji))
+                }]},
+                options:{
+                    scales:{
+                        x:{title:{display:true,text:'Hour of Day'},min:0,max:24},
+                        y:{title:{display:true,text:'Mood'},ticks:{callback:i=>emojis[i]}}
+                    },
+                    plugins:{
+                        tooltip:{
+                            callbacks:{
+                                label: ctx=>`${ctx.raw.emoji} @ ${new Date(ctx.raw.created_at).toLocaleTimeString()}`
+                            }
+                        }
+                    }
+                }
+            });
+
+        } else if(view==='weekly'){
+            const messages = await fetch(`/moods/messages?view=weekly&limit=500`).then(r=>r.json());
+            let filtered = messages;
+            if(currentMonthFilter) filtered = filtered.filter(m=>new Date(m.created_at).getMonth()+1 === currentMonthFilter);
+            if(currentDayFilter) filtered = filtered.filter(m=>new Date(m.created_at).getDate() === currentDayFilter);
+
+            const emojis = [...new Set(filtered.map(m=>m.content))];
+            const dataPoints = filtered.map(m=>{
+                const date = new Date(m.created_at);
+                const day = date.getDay(); // 0=Sun
+                const y = emojis.indexOf(m.content);
+                return {x:day,y,emoji:m.content,created_at:m.created_at};
+            });
+
+            if(chartInstance) chartInstance.destroy();
+            chartInstance = new Chart(canvas.getContext('2d'),{
+                type:'scatter',
+                data:{datasets:[{
+                    label:'Weekly Mood Scatter',
+                    data:dataPoints,
+                    pointRadius:8,
+                    pointBackgroundColor:dataPoints.map(d=>emojiColor(d.emoji))
+                }]},
+                options:{
+                    scales:{
+                        x:{title:{display:true,text:'Day of Week'},ticks:{callback:i=>['Sun','Mon','Tue','Wed','Thu','Fri','Sat'][i]}},
+                        y:{title:{display:true,text:'Mood'},ticks:{callback:i=>emojis[i]}}
+                    },
+                    plugins:{tooltip:{callbacks:{label: ctx=>`${ctx.raw.emoji} @ ${new Date(ctx.raw.created_at).toLocaleString()}`}}}
+                }
+            });
+
+        } else if(view==='monthly' || view==='yearly'){
+            const messages = await fetch(`/moods/messages?view=${view}&limit=2000`).then(r=>r.json());
+            const counts = {};
+            messages.forEach(m=>{
+                const date = new Date(m.created_at);
+                let key;
+                if(view==='monthly'){
+                    key = date.getDate();
+                    if(currentMonthFilter && (date.getMonth()+1) !== currentMonthFilter) return;
+                } else {
+                    key = date.getMonth()+1;
+                }
+                counts[key] ??= {};
+                counts[key][m.content] = (counts[key][m.content]||0)+1;
+            });
+
+            board.innerHTML = '';
+            const calendarDiv = document.createElement('div');
+            calendarDiv.className='calendar';
+            calendarDiv.style.gridTemplateColumns = `repeat(${view==='monthly'?7:12},70px)`;
+
+            const maxKey = view==='monthly'?31:12;
+
+            for(let i=1;i<=maxKey;i++){
+                const cell = document.createElement('div');
+                cell.className='calendar-cell';
+                const dayCounts = counts[i]||{};
+                let topEmoji='❓';
+                let maxCount=0;
+                for(const [e,c] of Object.entries(dayCounts)){
+                    if(c>maxCount){ topEmoji=e; maxCount=c; }
+                }
+
+                let labelText = view==='monthly' ? i : ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'][i-1];
+                cell.innerHTML = `<div>${topEmoji}</div><div class="calendar-label">${labelText}</div>`;
+                if(maxCount>0) cell.title = `Count: ${maxCount}`;
+
+                // Click navigation
+                if(view==='yearly'){
+                    cell.onclick = ()=> {
+                        currentMonthFilter = i;
+                        currentDayFilter = null;
+                        loadView('monthly', document.querySelector('.tab-button:nth-child(3)'));
+                    };
+                } else if(view==='monthly'){
+                    cell.onclick = ()=> {
+                        currentDayFilter = i;
+                        loadView('daily', document.querySelector('.tab-button:nth-child(1)'));
+                    };
+                }
+
+                calendarDiv.appendChild(cell);
+            }
+
+            if(view==='yearly'){
+                const labelRow = document.createElement('div');
+                labelRow.style.display='grid';
+                labelRow.style.gridTemplateColumns='repeat(12,70px)';
+                labelRow.style.marginTop='5px';
+                for(let i=0;i<12;i++){
+                    const label = document.createElement('div');
+                    label.style.textAlign='center';
+                    label.style.fontSize='0.8em';
+                    labelRow.appendChild(label);
+                }
+                board.appendChild(calendarDiv);
+                board.appendChild(labelRow);
+            } else {
+                board.appendChild(calendarDiv);
+            }
+        }
+    }
+
+    await fetchAndRender();
+    if(refreshInterval) clearInterval(refreshInterval);
+    refreshInterval = setInterval(fetchAndRender,10000);
+}
+
+// initial load
+loadView('daily', document.querySelector('.tab-button.active'));
+</script>
+</body>
+</html>
